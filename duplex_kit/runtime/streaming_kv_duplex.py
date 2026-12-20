@@ -553,26 +553,31 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
         turn_age_frames: int,
         frame_idx: int,
     ) -> None:
+        # Snapshot the boundary, not the audio: new input belongs to the
+        # next probe even when requests take longer than one chunk.
+        batch_size = len(st.turn_chunk_frames)
+
         def _worker() -> None:
             try:
                 # Drain a YIELD backlog one request at a time. If a request
                 # fails, only its own acceptance is unknown; later frames
                 # remain queued. Fold a short tail into the final full step.
+                remaining = batch_size
                 while True:
+                    count = remaining
+                    if self.active_input_mode == "audio_stream" and remaining >= 2 * self.chunk_frames:
+                        count = self.chunk_frames
                     with session.state_lock:
                         if session.closed or session.generation_epoch != epoch or not st.turn_active:
                             return
-                        count = len(st.turn_chunk_frames)
-                        more = self.active_input_mode == "audio_stream" and count >= 2 * self.chunk_frames
-                        if more:
-                            count = self.chunk_frames
                         frames = st.turn_chunk_frames[:count]
                         del st.turn_chunk_frames[:count]
                     chunk = torch.cat(frames, dim=0)
                     gain = self._compute_mic_gain(session, chunk)
                     pcm_bytes = _pcm_24k_to_16k_f32_bytes(chunk, gain=gain)
                     res = self.kv_client.turn_push_probe(pcm_f32_bytes=pcm_bytes, generate_bc=False)
-                    if not more:
+                    remaining -= count
+                    if not remaining:
                         break
                 # An earlier probe may predate the correction. Only act on a
                 # decision covering the latest submission.
@@ -619,6 +624,11 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     elif st.turn_silence_frames >= 8 and (p_s + p_b) >= 0.45 and p_s >= 0.03:
                         should_speak = True
 
+                    # Speech received during the batch may change the answer.
+                    pending_speech = len(st.turn_chunk_frames) > st.turn_silence_frames
+                    if pending_speech:
+                        should_speak = False
+
                     chunk_rms = float(torch.sqrt(torch.mean(chunk * chunk)).item())
                     asr_log = f" asr={asr_text!r}" if asr_text else ""
                     print(
@@ -655,7 +665,8 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     # When user pauses >= 240ms (sil >= 3) and turn-end cues (P(S)+P(B) >= 0.30) appear,
                     # pre-generate + TTS-synthesize the 1st clause so SPEAK releases with ~0ms TTFA!
                     if (
-                        st.turn_silence_frames >= 3
+                        not pending_speech
+                        and st.turn_silence_frames >= 3
                         and st.turn_voiced_frames >= 8
                         and (p_s >= 0.15 or (p_s + p_b) >= 0.25)
                         and st.spec_first_clause is None
@@ -1356,14 +1367,11 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                         self._launch_kv_backchannel(session, st, epoch, reason="pause_sync_80ms", avoid_words=avoid)
 
                 ready = st.turn_active and not st.turn_probe_in_flight and not st.overlap_probe_in_flight
-                if ready and len(st.turn_chunk_frames) >= self.chunk_frames:
-                    st.turn_probe_in_flight = True
-                    turn_age = frame_idx - st.turn_start_frame
-                    self._launch_kv_turn_probe(session, st, epoch, turn_age, frame_idx)
-
-                # Safety fallback: if user actually spoke and then stopped for 1.6s without P(S) firing,
-                # commit & speak instead of silently discarding! Only cancel if noise/non-speech.
-                elif ready and st.turn_silence_frames >= 20:
+                # Slow probes can leave a full chunk of silence on every step.
+                # Prioritize the 1.6 s fallback once speech and trailing audio
+                # have been submitted, never while a correction is still queued.
+                submitted_silence = st.turn_silence_frames - len(st.turn_chunk_frames)
+                if ready and st.turn_silence_frames >= 20 and submitted_silence >= 2 * self.chunk_frames:
                     recent_bc_copy = list(st.turn_bc_texts)
                     spec_ready = st.spec_first_clause
                     st.spec_first_clause = None
@@ -1391,6 +1399,10 @@ class StreamingKVDuplexEngine(NativeAudioDuplexEngine):
                     else:
                         st.last_asr_text = ""
                         Thread(target=self.kv_client.turn_cancel, daemon=True).start()
+                elif ready and len(st.turn_chunk_frames) >= self.chunk_frames:
+                    st.turn_probe_in_flight = True
+                    turn_age = frame_idx - st.turn_start_frame
+                    self._launch_kv_turn_probe(session, st, epoch, turn_age, frame_idx)
 
         # Pop 80ms audio frame from vocal cord buffer (or return 5ms fade-out frame on YIELD)
         if barge_in_triggered and fade_frame_override is not None:

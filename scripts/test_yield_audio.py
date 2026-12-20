@@ -95,6 +95,48 @@ def test_failed_submission_leaves_unsent_audio_before_new_frames(conversation):
     assert calls == [[1, 2, 3], [4, 5, 6], [7, 8, 9, 10, 11]]
 
 
+def test_probe_finishes_its_batch_even_when_more_frames_arrive(conversation):
+    engine, session, brain, feed = conversation
+    session.vocal_buffer.reset()
+    st = engine._get_kv_state(session)
+    st.begin_turn(1, [torch.full((1920,), float(i)) for i in range(1, 7)], voiced=6)
+    started, release = Event(), Event()
+    workers = []
+
+    def push(**kwargs):
+        workers.append(current_thread())
+        started.set()
+        release.wait(5)
+        return {"probed": True, "p_w": 1.0}
+
+    brain.turn_push_probe.side_effect = push
+    try:
+        feed(7)
+        assert started.wait(2)
+        for i in range(8, 16):
+            feed(i)
+    finally:
+        release.set()
+    workers[0].join(2)
+    assert not st.turn_probe_in_flight
+    assert [list(c.kwargs["pcm_f32_bytes"]) for c in brain.turn_push_probe.call_args_list] == [
+        [1, 2, 3], [4, 5, 6, 7]
+    ]
+    assert [int(frame[0]) for frame in st.turn_chunk_frames] == list(range(8, 16))
+
+
+def test_silence_fallback_is_not_starved_by_queued_silence(conversation, monkeypatch):
+    engine, session, brain, feed = conversation
+    session.vocal_buffer.reset()
+    st = engine._get_kv_state(session)
+    st.begin_turn(1, [torch.zeros(1920) for _ in range(3)], voiced=8, silence=19)
+    speak = Mock()
+    monkeypatch.setattr(engine, "_launch_kv_speak_stream", speak)
+    feed(28, voiced=False)
+    speak.assert_called_once()
+    assert not brain.turn_push_probe.called
+
+
 def test_non_yield_does_not_leak_into_next_interruption(conversation):
     engine, session, brain, feed = conversation
     brain.overlap_push_probe.return_value = {"probed": True, "action": "CONTINUE"}
